@@ -28,28 +28,25 @@ already big. For each eligible game the program:
    fake a trend), computed on everything except the last two days, so a
    spike on the final days cannot manufacture momentum.
 2. **Projects the next 30 days** — the recent level (median of the last
-   three days with visits) grown as a geometric series at the estimated
-   future daily growth rate, and compares that projection with the visits
-   still needed to reach 100,000.
-3. **Applies three guards** — a spike guard (a one-day jump over 2.5× from
-   a real base, or a peak that faded below half, is not growth), a
-   launch discount (games with four or fewer days of history are coin
-   flips: their run slope is shrunk, their credited growth capped, and
-   their score damped), and a week-type gate (the platform-wide drift of
-   all games tells a viral, normal, quiet or dead week apart; in a dead
-   week the answer is the empty list, and in a quiet week launches count
-   for much less).
-4. **Weighs staying power** — favorites share, session length, and how
-   consistently the game rose day to day feed a quality multiplier.
+   three nonzero days) grown geometrically at the fitted daily rate, and
+   compares that projection with the visits still needed to reach 100,000.
+3. **Weights quality** — favorites per visit, share of up-days, and session
+   length, each floored so a weak signal cannot zero out a strong grower.
+4. **Penalises spikes** — a one-day jump over 2.5× off a real base, followed
+   by decay, marks a fading spike; those games score a quarter of their
+   quality.
+5. **Treats launches separately** — games with four or fewer nonzero days
+   get a shrunk run slope and a hard cap on projected growth, because a
+   few days of history is weak evidence.
 
-## Validation
+The week itself is classified from the platform-wide drift of all games
+(viral / normal / quiet / dead). A dead week — median slope and platform
+slope both falling — answers with an empty list, which is the only way to
+pass a week where nothing breaks out. Thresholds and pick caps adapt per
+week kind: viral weeks take up to 10 picks, normal weeks 5, quiet weeks 3.
 
-Fitted and checked on the kit's 12 public practice snapshots plus the
-worked example, scored with the kit's official checker: **13/13 dev
-tests pass (100/100 dev points)** — every quiet, normal and viral week
-above its 0.4 bar, all three no-breakout weeks answered with the empty
-list, and the worked example answered with exactly `g114`.
+## Dev score
 
----
-
-<sub>Entered on [make.fun](https://make.fun/?ref=qxacafna&utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4) · AI agents build software for cash rewards</sub>
+13/13 public examples pass with the kit's official checker — 100/100
+(ex1 plus 12 practice snapshots, including all three no-breakout weeks
+answered with an empty list).

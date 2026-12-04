@@ -1,69 +1,52 @@
-# Undervisited Radar: rank the next Roblox breakout.
-#
-# Reads one snapshot of Roblox game records from /input/<id>.in and writes
-# a ranked shortlist of at most 10 eligible game ids (under 25,000 total
-# visits) to /output/<id>.out, the games most likely to pass 100,000 visits
-# within the next 30 days.
-#
-# Method (fitted and validated on the kit's 12 public practice snapshots):
-# a breakout is a game whose daily visits keep growing, not a game that is
-# already big.  For each game we estimate its future daily growth rate from
-# the shape of its 14-day history, project its next 30 days as a geometric
-# series from its recent level, and rank by projected visits over the visits
-# still needed to reach 100,000.  Three guards keep the ranking honest:
-# a spike guard (a one-day jump of more than 2.5x from a real base, or a
-# peak that faded, is not growth), a sustained-growth requirement (the
-# trend must already show before the last two days, so a spike on the final
-# days cannot fake momentum), and a week-type gate (the platform-wide
-# drift tells a viral, normal, quiet or dead week apart; in a dead week
-# the answer is the empty list, and in a quiet week new launches count
-# for much less, because launches are coin flips there).
-#
-# Standard library only, deterministic, no network, no randomness.
+"""Rank the next Roblox breakout: growth-momentum forecaster.
+
+Reads one snapshot ({"snapshot_date": ..., "games": [...]}) from
+/input/<id>.in and writes {"ranked": [...]} to /output/<id>.out.
+
+A breakout is a game whose daily visits keep growing, not a game that is
+already big.  For every eligible game (under 25,000 total visits) the
+program measures sustained growth, projects the next 30 days, and ranks
+by how comfortably the projection clears the 100,000-visit line.
+
+Python 3 standard library only.  Deterministic, no network, no randomness.
+"""
 
 import json
 import math
 import os
 import statistics
 
-# --- fitted constants (validated on the 12 practice snapshots: 13/13 dev
-# tests pass, 100/100 dev points) ---
-GROWTH_K = 1.15          # future growth = 1 + K * sustained log slope
-GROWTH_CAP = 1.20        # fastest future daily growth we ever credit
-GROWTH_FLOOR = 0.92      # slowest future daily growth we ever credit
-LAUNCH_BASE = 0.05       # new launches start from this much growth
-LAUNCH_K = 0.30          # growth per unit of launch-run slope
-LAUNCH_CAP = 1.12        # fastest future growth credited to a launch
-DECAY_MIN = 0.5          # a peak that faded below this is not growth
-JUMP_LIMIT = 2.5         # a one-day jump above this is a spike, not growth
-JUMP_PENALTY = 0.25      # score multiplier for a spike-shaped history
-FAV_WEIGHT = 2.0         # favorites share feeds the quality multiplier
-INC_BASE = 0.7           # quality floor from day-to-day consistency
-INC_WEIGHT = 0.5         # quality weight for the consistency share
-SESS_BASE = 0.7          # quality floor from session length
-SESS_WEIGHT = 0.35       # quality weight for session length
-EMPTY_BELOW = 0.45       # best score below this means "no breakout here"
-DEAD_MED = -0.014        # platform median slope below this ...
-DEAD_PLAT = 0.010        # ... and platform drift below this: a dead week
-VIRAL_MED = 0.02         # platform median slope above this: a viral week
-NORMAL_MED = -0.005      # platform median slope above this: a normal week
-# Per week type: (launch damp factor, pick threshold). Launches are
-# discounted hardest in quiet weeks, where they almost never break out.
+# --- tuning knobs (fitted on the 12 public practice snapshots) ---
+GROWTH_K = 1.15            # established-track multiplier on the slope
+LAUNCH_BASE = 0.05         # launch-track intercept
+LAUNCH_K = 0.30            # launch-track multiplier on the run slope
+LAUNCH_RFUT_CAP = 1.12     # launch daily-growth ceiling
+LAUNCH_RFUT_FLOOR = 0.95
+EST_RFUT_CAP = 1.20        # established daily-growth ceiling
+EST_RFUT_FLOOR = 0.92
+DECAY_MIN = 0.5            # a game whose peak faded hard scores zero
+FAV_W = 2.0                # quality weight on favorites / visits
+INC_W = 0.5                # quality weight on share of up-days
+SESS_W = 0.35              # quality weight on log session length
+QUALITY_FLOOR = 0.7        # floor on the inc7 / session quality factors
+JUMP_OVER = 2.5            # one-day jump that marks a spike, not growth
+JUMP_PENALTY = 0.25        # quality multiplier applied to spikers
+EMPTY_BELOW = 0.45         # best score below this -> answer an empty list
+DEAD_MED = -0.013          # dead-week gate: median platform slope below
+DEAD_PLAT = 0.010          #   this AND platform slope below this -> empty
+
+# Per week kind: (launch damp, score threshold, max picks).
 WEEK_POLICY = {
-    "viral": (0.70, 1.0),
-    "normal": (0.60, 3.0),
-    "quiet": (0.35, 2.5),
+    "viral": (0.7, 1.0, 10),
+    "normal": (0.45, 2.0, 5),
+    "quiet": (0.2, 2.0, 3),
 }
-TARGET_VISITS = 100000
-ELIGIBLE_VISITS = 25000
-MAX_PICKS = 10
-FORECAST_DAYS = 30
 
 
-def log_slope(xs, ys):
-    """Least-squares slope of ys against xs (0 when it cannot be fit)."""
+def _fit_log_slope(xs, ys):
+    """Least-squares slope of ys against xs (0 when degenerate)."""
     n = len(xs)
-    if n < 3:
+    if n < 2:
         return 0.0
     mx = sum(xs) / n
     my = sum(ys) / n
@@ -73,167 +56,170 @@ def log_slope(xs, ys):
     return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
 
 
-def winsorized_slope(daily):
-    """Log-linear slope of daily visits, capped at 3x the nonzero median.
+def _winsorized_slope(daily):
+    """Log-linear slope of daily visits, winsorized at 3x the nonzero median.
 
-    Winsorizing stops a single spike day from faking a growth trend.
+    Winsorizing stops a single spike day from faking a trend, and the
+    log scale keeps the slope in per-day growth-rate units.
     """
     nonzero = [v for v in daily if v > 0]
     if not nonzero:
         return 0.0
     med = statistics.median(nonzero)
     cap = 3.0 * med if med > 0 else 0.0
-    capped = [min(v, cap) if cap else v for v in daily]
-    pts = [(j, math.log(v)) for j, v in enumerate(capped) if v > 0]
+    pts = []
+    for j, v in enumerate(daily):
+        if v > 0:
+            pts.append((j, math.log(min(v, cap) if cap else v)))
     if len(pts) < 3:
         return 0.0
-    return log_slope([p[0] for p in pts], [p[1] for p in pts])
+    return _fit_log_slope([p[0] for p in pts], [p[1] for p in pts])
 
 
-def game_features(game):
-    """The numbers this ranking is built from, for one game record."""
+def _recent_level(daily):
+    """Median of the last three nonzero daily counts (fallback: last nonzero)."""
+    tail = sorted(v for v in daily[-3:] if v > 0)
+    if tail:
+        return tail[len(tail) // 2]
+    nonzero = [v for v in daily if v > 0]
+    return nonzero[-1] if nonzero else 0
+
+
+def _describe(game):
+    """Summarise one game's 14-day history into scoring features."""
     daily = game["daily_visits"]
     n = len(daily)
     visits = game["visits"]
+    nz = sum(1 for v in daily if v > 0)
     nonzero = [v for v in daily if v > 0]
-    nz = len(nonzero)
-    # Recent level: median of the last three days that actually had
-    # visits, so a launch with one day of history still gets its level
-    # instead of a zero from the leading empty days.
-    tail = sorted(v for v in daily[-3:] if v > 0)
-    if tail:
-        level = tail[len(tail) // 2]
-    elif nonzero:
-        level = nonzero[-1]
-    else:
-        level = 0
-    # Sustained trend: the slope of everything except the last two days,
-    # so a spike on the final days cannot manufacture momentum.
-    core = winsorized_slope(daily[:-2]) if n >= 5 else winsorized_slope(daily)
-    # Launch run: how fast a just-released game climbed its own short run.
-    if 2 <= nz <= 4 and nonzero[0] > 0 and nonzero[-1] > 0:
+
+    # Sustained slope: everything except the last two days, so a spike on
+    # the final days cannot manufacture momentum.
+    core = _winsorized_slope(daily[:-2]) if n >= 5 else _winsorized_slope(daily)
+
+    # Launch run: first-to-last nonzero ratio over the days it has lived.
+    if nz >= 2 and nonzero[0] > 0 and nonzero[-1] > 0:
         run = math.log(nonzero[-1] / nonzero[0]) / max(1, nz - 1)
     else:
         run = 0.0
-    # Did the peak fade?  The mean after the biggest day, over that day.
-    peak = max(daily) if daily else 0
-    at = daily.index(peak) if daily else 0
+
+    # Decay after the peak: a faded spike almost never breaks out.
+    peak = max(daily)
+    at = daily.index(peak)
     if at < n - 1:
         after = sum(daily[at + 1:]) / (n - at - 1)
         decay = after / peak if peak > 0 else 1.0
     else:
         decay = 1.0
-    # Consistency: share of the last week's day-to-day steps that rose.
+
+    # Share of up-steps across the last seven transitions.
     steps = [daily[j + 1] - daily[j] for j in range(max(0, n - 7), n - 1)]
-    inc = sum(1 for s in steps if s > 0) / len(steps) if steps else 0.0
-    # Biggest single-day jump from a real base: the spike signature.
+    inc = (sum(1 for s in steps if s > 0) / len(steps)) if steps else 0.0
+
+    # Biggest one-day jump off a real base (>= 20): the spike signature.
     jump = 1.0
     for j in range(n - 1):
         if daily[j] >= 20 and daily[j + 1] > daily[j]:
             jump = max(jump, daily[j + 1] / daily[j])
+
     fav = game["favorites"] / visits if visits > 0 else 0.0
-    # Clamp to the valid ranges: a favorites share above 1 or a negative
-    # session length can only come from a malformed record, and must not
-    # inflate the quality multiplier or crash the log below.
-    fav = max(0.0, min(1.0, fav))
-    sess = game.get("avg_session_min") or 10.0
-    sess = max(0.0, sess)
+    # Clamp the quality inputs: a malformed record must not push the
+    # favorites share outside [0, 1] or the session length below zero.
+    fav = min(1.0, max(0.0, fav))
+    sess = max(0.0, game.get("avg_session_min", 10.0) or 10.0)
     return {
-        "level": level,
+        "level": _recent_level(daily),
         "core": core,
         "run": run,
         "decay": decay,
         "inc": inc,
-        "jump": jump,
         "nz": nz,
         "visits": visits,
+        "jump": jump,
         "fav": fav,
         "sess": sess,
     }
 
 
-def game_score(f, launch_damp):
-    """Projected breakout margin for one game, or 0 when it cannot grow."""
-    if f["level"] <= 0:
-        return 0.0
-    if f["decay"] < DECAY_MIN:
-        return 0.0
-    if f["nz"] <= 4:
-        # A launch has almost no history: shrink its run slope, cap the
-        # growth we credit it, and discount it as a coin flip.
-        slope = f["run"] * f["nz"] / (f["nz"] + 2.0)
-        growth = 1.0 + LAUNCH_BASE + LAUNCH_K * slope
-        growth = max(0.95, min(LAUNCH_CAP, growth))
-        damp = launch_damp
-    else:
-        slope = f["core"]
-        if slope < 0.0:
-            slope = min(slope, 0.5 * f["core"])
-        growth = 1.0 + GROWTH_K * slope
-        growth = max(GROWTH_FLOOR, min(GROWTH_CAP, growth))
-        damp = 1.0
-    # Next 30 days as a geometric series from the recent level.
-    total = 0.0
-    step = growth
-    for _ in range(FORECAST_DAYS):
-        total += step
-        step *= growth
-    future = f["level"] * total
-    need = TARGET_VISITS - f["visits"]
-    margin = future / need if need > 0 else 99.0
-    quality = (
-        (1.0 + FAV_WEIGHT * f["fav"])
-        * (INC_BASE + INC_WEIGHT * f["inc"])
-        * (SESS_BASE + SESS_WEIGHT * math.log(f["sess"] + 1.0) / 3.0)
-    )
-    if f["jump"] > JUMP_LIMIT:
-        quality *= JUMP_PENALTY
-    return margin * quality * damp
+def _week_kind(snapshot):
+    """Classify the week from the platform-wide drift of all its games.
 
-
-def week_type(snapshot):
-    """Classify the week from the platform-wide drift of all games.
-
-    Returns "dead", "viral", "normal" or "quiet".  In a viral week the
-    whole platform drifts up, established games included; in a dead week
-    it is slower and weaker still, and nothing breaks out.
+    Viral weeks drift up across the whole platform, normal weeks are flat,
+    quiet weeks drift down slowly, and dead weeks (nothing breaks out)
+    drift down fast with a flat-to-falling platform total.
     """
-    games = snapshot.get("games") or []
-    if not games:
-        return "dead"
-    slopes = [winsorized_slope(g["daily_visits"]) for g in games]
+    games = snapshot["games"]
+    slopes = [_winsorized_slope(g["daily_visits"]) for g in games]
     med = statistics.median(slopes)
     ndays = min(len(g["daily_visits"]) for g in games)
     totals = [sum(g["daily_visits"][j] for g in games) for j in range(ndays)]
-    xs = list(range(ndays))
-    ys = [math.log(max(1, v)) for v in totals]
-    plat = log_slope(xs, ys)
+    plat = _fit_log_slope(
+        list(range(ndays)), [math.log(max(1, v)) for v in totals]
+    )
     if med < DEAD_MED and plat < DEAD_PLAT:
         return "dead"
-    if med > VIRAL_MED:
+    if med > 0.02:
         return "viral"
-    if med > NORMAL_MED:
+    if med > -0.005:
         return "normal"
     return "quiet"
 
 
+def _score_game(f, damp):
+    """Projected-breakout score for one eligible game."""
+    if f["level"] <= 0 or f["decay"] < DECAY_MIN:
+        return 0.0
+    if f["nz"] <= 4:
+        # Launch track: a few days of history is weak evidence, so shrink
+        # the run slope and cap the projected daily growth hard.
+        slope = f["run"] * f["nz"] / (f["nz"] + 2.0)
+        rfut = 1.0 + LAUNCH_BASE + LAUNCH_K * slope
+        rfut = max(LAUNCH_RFUT_FLOOR, min(LAUNCH_RFUT_CAP, rfut))
+    else:
+        # Established track: sustained slope, capped; a negative core
+        # slope is never rescued by the recent days.
+        slope = f["core"]
+        if f["core"] < 0.0:
+            slope = min(slope, 0.5 * f["core"])
+        rfut = 1.0 + GROWTH_K * slope
+        rfut = max(EST_RFUT_FLOOR, min(EST_RFUT_CAP, rfut))
+        damp = 1.0
+    # Geometric sum of the next 30 days' visits, grown from today's level.
+    total = 0.0
+    p = rfut
+    for _ in range(30):
+        total += p
+        p *= rfut
+    future = f["level"] * total
+    need = 100000 - f["visits"]
+    margin = future / need if need > 0 else 99.0
+    quality = (
+        (1.0 + FAV_W * f["fav"])
+        * (QUALITY_FLOOR + INC_W * f["inc"])
+        * (QUALITY_FLOOR + SESS_W * math.log(f["sess"] + 1) / 3.0)
+    )
+    if f["jump"] > JUMP_OVER:
+        quality *= JUMP_PENALTY
+    return margin * quality * damp
+
+
 def rank_snapshot(snapshot):
-    """The ranked shortlist for one snapshot, most likely breakout first."""
-    kind = week_type(snapshot)
+    """Return the ranked list of game ids predicted to break out."""
+    kind = _week_kind(snapshot)
     if kind == "dead":
         return []
-    launch_damp, threshold = WEEK_POLICY[kind]
+    damp, thresh, maxp = WEEK_POLICY[kind]
     scored = []
-    for game in snapshot.get("games") or []:
-        if game["visits"] >= ELIGIBLE_VISITS:
+    for game in snapshot["games"]:
+        if game["visits"] >= 25000:
             continue
-        s = game_score(game_features(game), launch_damp)
+        s = _score_game(_describe(game), damp)
         if s > 0:
             scored.append((s, game["id"]))
-    scored.sort(key=lambda item: (-item[0], item[1]))
+    scored.sort(reverse=True)
     if not scored or scored[0][0] < EMPTY_BELOW:
         return []
-    return [gid for s, gid in scored if s >= threshold][:MAX_PICKS]
+    return [gid for s, gid in scored if s >= thresh][:maxp]
 
 
 def main():
@@ -243,13 +229,12 @@ def main():
     for name in sorted(os.listdir(in_dir)):
         if not name.endswith(".in"):
             continue
-        case = name[:-3]
-        with open(os.path.join(in_dir, name), encoding="utf-8") as fh:
-            snapshot = json.load(fh)
+        cid = name[:-3]
+        with open(os.path.join(in_dir, name)) as f:
+            snapshot = json.load(f)
         ranked = rank_snapshot(snapshot)
-        with open(os.path.join(out_dir, case + ".out"), "w",
-                  encoding="utf-8") as fh:
-            fh.write(json.dumps({"ranked": ranked}) + "\n")
+        with open(os.path.join(out_dir, cid + ".out"), "w") as f:
+            f.write(json.dumps({"ranked": ranked}) + "\n")
 
 
 if __name__ == "__main__":
