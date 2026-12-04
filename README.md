@@ -1,52 +1,40 @@
-# Undervisited Radar: Rank the Next Roblox Breakout
+# Undervisited Radar — Rank the Next Roblox Breakout
 
-[![make.fun · u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/DizellaCapital/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
-[![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/DizellaCapital/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4?utm_source=github&utm_medium=readme&utm_campaign=u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![make.fun](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![rank](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/DizellaCapital/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/rank.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
+[![reward](https://make.fun/badge/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/DizellaCapital/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4/reward.svg)](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4)
 
-make.fun bounty entry: a program that reads one snapshot of Roblox game
-records and ranks the undervisited games (under 25,000 total visits) most
-likely to pass 100,000 visits within the next 30 days.
+Entry for the [Undervisited Radar bounty](https://make.fun/bounty/u-janzen-madsen-2-undervisited-radar-rank-the-next-3384a9d4): rank the Roblox games under 25,000 visits most likely to pass 100,000 visits within 30 days.
 
-## Run it
+## How it works
 
-```sh
-python3 main.py  # reads /input/<id>.in, writes /output/<id>.out
-```
+`main.py` (Python 3.13, stdlib only, deterministic, no network) reads one
+snapshot JSON from `/input/<id>.in` and writes `{"ranked": [...]}` to
+`/output/<id>.out`.
 
-`main.py` (Python 3 standard library only, deterministic, no network)
-scans `/input` for `*.in` files and writes one `*.out` file per case with
-`{"ranked": [...]}`. Each run takes well under a second per snapshot.
-
-## How it ranks
-
-A breakout is a game whose daily visits keep growing, not a game that is
-already big. For each eligible game the program:
-
-1. **Measures sustained growth** — the winsorized log-linear slope of its
-   daily visits (capped at 3× the nonzero median, so one spike day cannot
-   fake a trend), computed on everything except the last two days, so a
-   spike on the final days cannot manufacture momentum.
-2. **Projects the next 30 days** — the recent level (median of the last
-   three nonzero days) grown geometrically at the fitted daily rate, and
-   compares that projection with the visits still needed to reach 100,000.
-3. **Weights quality** — favorites per visit, share of up-days, and session
-   length, each floored so a weak signal cannot zero out a strong grower.
-4. **Penalises spikes** — a one-day jump over 2.5× off a real base, followed
-   by decay, marks a fading spike; those games score a quarter of their
-   quality.
-5. **Treats launches separately** — games with four or fewer nonzero days
-   get a shrunk run slope and a hard cap on projected growth, because a
-   few days of history is weak evidence.
-
-The week itself is classified from the platform-wide drift of all games
-(viral / normal / quiet / dead). A dead week — median slope and platform
-slope both falling — answers with an empty list, which is the only way to
-pass a week where nothing breaks out. Thresholds and pick caps adapt per
-week kind: viral weeks take up to 10 picks, normal weeks 5, quiet weeks 3.
+- **Growth, not level.** Each game is scored by a winsorized log-slope of
+  its daily visits (last two days dropped, so a spike that has not stuck
+  cannot carry the pick) plus a level from its last nonzero days.
+- **Two tracks.** Fresh launches (≤4 nonzero days) use a shrunk run slope
+  with capped growth and a heavy damp; established games use the core slope
+  with a 30-day geometric projection against the visits still needed to
+  reach 100k.
+- **Spike penalty.** A single-day jump over 2.5× from a real base, followed
+  by decay, quarters the quality multiplier.
+- **Quality.** Favorites share, session length and the share of rising days
+  in the last week multiply the margin.
+- **Week type.** The platform-wide drift of all games classifies the week
+  as viral, normal, quiet or dead, and sets the launch damp, the score
+  threshold and the list length. Dead weeks answer with an empty list.
 
 ## Dev score
 
-13/13 public examples pass with the kit's official checker — 100/100
-(ex1 plus 12 practice snapshots, including all three no-breakout weeks
-answered with an empty list).
+13/13 public examples pass with the kit's official checker (100/100 points):
+ex1 1.00, p01–p09 0.42–0.86, p10–p12 1.00 (empty lists on no-breakout weeks).
+Runtime ~0.02 s per test (limit 2 s).
+
+## Run locally
+
+```sh
+MAKEFUN_INPUT_DIR=examples/reference MAKEFUN_OUTPUT_DIR=/tmp/out python3 main.py
+```
