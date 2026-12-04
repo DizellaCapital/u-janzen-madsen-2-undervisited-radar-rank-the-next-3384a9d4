@@ -132,7 +132,12 @@ def game_features(game):
         if daily[j] >= 20 and daily[j + 1] > daily[j]:
             jump = max(jump, daily[j + 1] / daily[j])
     fav = game["favorites"] / visits if visits > 0 else 0.0
+    # Clamp to the valid ranges: a favorites share above 1 or a negative
+    # session length can only come from a malformed record, and must not
+    # inflate the quality multiplier or crash the log below.
+    fav = max(0.0, min(1.0, fav))
     sess = game.get("avg_session_min") or 10.0
+    sess = max(0.0, sess)
     return {
         "level": level,
         "core": core,
